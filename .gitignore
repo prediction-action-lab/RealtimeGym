@@ -46,3 +46,13 @@ configs/example-gpt-5-mini-planning.yaml
 configs/example-gemini-2.5-flash-reactive.yaml
 configs/example-gemini-2.5-flash-planning.yaml
 configs/example-deepseek-v3.2-planning.yaml
+objective.md
+
+# CHTC submit files, fetched results and local-only outputs
+chtc/*.sub
+rft_results/
+rft_full_results/
+build/
+snake_sft_eval_results/plot_figure1_sft_v2.py
+snake_sft_eval_results/snake_figure1_vs_sft_v2.pdf
+configs/qwen-3-8B-snake-rft-reactive.yaml
