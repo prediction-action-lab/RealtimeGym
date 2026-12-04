@@ -48,7 +48,7 @@ def ntokens(text):
     return len(_TOK(text, add_special_tokens=False)["input_ids"])
 
 
-def generate(url, model, prompt, n, max_tokens, temperature, timeout=600):
+def generate(url, model, prompt, n, max_tokens, temperature, timeout=600, thinking=False):
     """vLLM's OpenAI endpoint. enable_thinking=false matches the reactive
     config exactly -- a different chat template would make these samples
     unusable as training data for that same config."""
@@ -56,7 +56,7 @@ def generate(url, model, prompt, n, max_tokens, temperature, timeout=600):
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "n": n, "max_tokens": max_tokens, "temperature": temperature, "top_p": 0.95,
-        "chat_template_kwargs": {"enable_thinking": False},
+        "chat_template_kwargs": {"enable_thinking": bool(thinking)},
     }).encode()
     req = urllib.request.Request(url.rstrip("/") + "/chat/completions", data=body,
                                  headers={"Content-Type": "application/json",
