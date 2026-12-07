@@ -61,18 +61,19 @@ def food_distance(env):
     return min(reachable, default=2 * env.B)
 
 
-def choose(env, horizon, width, oracle):
+def choose(env, horizon, width, oracle, return_path=False):
+    """First move of the best beam path; with return_path, (first move, whole path)."""
     root = clone(env)
     if not oracle:
         root.spawn_food = lambda: None      # instance attribute, carried over by clone()
-    # (rank, env, first action, discounted food)
-    beam, fallback = [((), root, None, 0.0)], env.dir
+    # (rank, env, first action, discounted food, moves so far)
+    beam, fallback, path = [((), root, None, 0.0, ())], env.dir, (env.dir,)
     for depth in range(horizon):
         children = {}
-        for _, node, first, eaten in beam:
+        for _, node, first, eaten, moves in beam:
             if node.terminal:               # turn limit reached: keep as it is
                 children[(first, tuple(node.snake), "end")] = (
-                    (eaten, node.B ** 2, 0), node, first, eaten)
+                    (eaten, node.B ** 2, 0), node, first, eaten, moves)
                 continue
             for a in node.get_possible_actions():
                 f = clone(node)
@@ -85,14 +86,14 @@ def choose(env, horizon, width, oracle):
                 safe = space >= min(len(f.snake), 12)
                 rank = (safe, e, min(space, 12), -food_distance(f))
                 key = (tuple(f.snake), f.dir, tuple(sorted(f.food)))
-                item = (rank, f, first or a, e)
+                item = (rank, f, first or a, e, moves + (a,))
                 if key not in children or rank > children[key][0]:
                     children[key] = item
         if not children:                    # every path dies: keep the longest-lived one
             break
         beam = sorted(children.values(), key=lambda c: c[0], reverse=True)[:width]
-        fallback = beam[0][2]
-    return fallback
+        fallback, path = beam[0][2], beam[0][4]
+    return (fallback, path) if return_path else fallback
 
 
 def play(job):

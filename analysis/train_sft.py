@@ -115,6 +115,7 @@ def main():
                          "enable_thinking in the eval config.")
     ap.add_argument("--limit", type=int, default=0, help="cap examples (smoke tests)")
     ap.add_argument("--val-frac", type=float, default=0.05)
+    ap.add_argument("--init-adapter", default="", help="start from this LoRA instead of a new one")
     a = ap.parse_args()
 
     tok = AutoTokenizer.from_pretrained(a.base, trust_remote_code=True)
@@ -141,10 +142,15 @@ def main():
     model.config.use_cache = False
     model.gradient_checkpointing_enable()
     model.enable_input_require_grads()
-    model = get_peft_model(model, LoraConfig(
-        r=a.rank, lora_alpha=a.rank * 2, lora_dropout=0.05, task_type="CAUSAL_LM",
-        target_modules=["q_proj", "k_proj", "v_proj", "o_proj",
-                        "gate_proj", "up_proj", "down_proj"]))
+    if a.init_adapter:                       # keep training an existing LoRA (RL rounds)
+        from peft import PeftModel
+        model = PeftModel.from_pretrained(model, a.init_adapter, is_trainable=True)
+        print(f"  continuing from adapter {a.init_adapter}")
+    else:
+        model = get_peft_model(model, LoraConfig(
+            r=a.rank, lora_alpha=a.rank * 2, lora_dropout=0.05, task_type="CAUSAL_LM",
+            target_modules=["q_proj", "k_proj", "v_proj", "o_proj",
+                            "gate_proj", "up_proj", "down_proj"]))
     model.print_trainable_parameters()
 
     args = TrainingArguments(

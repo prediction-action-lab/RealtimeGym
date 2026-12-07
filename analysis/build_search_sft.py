@@ -35,20 +35,103 @@ sys.path.insert(0, str(REPO / "src"))
 sys.path.insert(0, str(REPO / "analysis"))
 from realtimegym.environments.snake import SnakeEnv  # noqa: E402
 from realtimegym.prompts import snake as P  # noqa: E402
-from search_player import choose, clone  # noqa: E402
+from search_player import choose, clone, free_space  # noqa: E402
 
 LOAD_BASE = {"E": 1000, "M": 5000, "H": 8000}   # env seed // 1000 = number of obstacles
 TARGET = "$$\n\\boxed{%s}\n$$"
 
 
+STEP = {"L": (-1, 0), "R": (1, 0), "U": (0, 1), "D": (0, -1)}
+
+
 def safe_moves(env):
+    return [a for a, _, status in neighbours(env) if status in ("free", "food")]
+
+
+def neighbours(env):
+    """[(move, cell, status)] for the <=3 legal moves, status from the env's own step():
+    free / food / wall / obstacle / body. The tail cell counts as free when the tail
+    moves out of it, exactly as the env decides."""
+    hx, hy = env.snake[-1]
     out = []
     for a in env.get_possible_actions():
+        cell = (hx + STEP[a][0], hy + STEP[a][1])
         f = clone(env)
         f.step(a)
-        if f.r >= 0:
-            out.append(a)
+        if f.r > 0:
+            status = "food"
+        elif f.r == 0:
+            status = "free"
+        elif cell[0] in (0, env.B - 1) or cell[1] in (0, env.B - 1):
+            status = "wall"
+        elif cell in env.obstacle:
+            status = "obstacle"
+        else:
+            status = "body"
+        out.append((a, cell, status))
     return out
+
+
+def room(env, cells):
+    """{move: cells reachable from the head after that move}, for the safe moves. The
+    search player ranks moves by this, and a small number means a dead end."""
+    out = {}
+    for a, _, status in cells:
+        if status in ("free", "food"):
+            f = clone(env)
+            f.step(a)
+            out[a] = free_space(f)
+    return out
+
+
+def dead_ends(env, cells):
+    """{move: True if that safe move leaves less room than the snake needs}, the same
+    test the search player uses to call a path unsafe (search_player.choose)."""
+    out = {}
+    for a, _, status in cells:
+        if status in ("free", "food"):
+            f = clone(env)
+            f.step(a)
+            out[a] = free_space(f) < min(len(f.snake), 12)
+    return out
+
+
+PLAN_LEN = 5
+
+
+def cell_lines(row, extra=lambda a: ""):
+    lines = [f"Head {tuple(row['head'])}, moving {row['dir']}."]
+    lines += [f"{a} -> {tuple(c)}: {s}{extra(a)}" for a, c, s in row["cells"]]
+    return lines
+
+
+def target(style, row):
+    """The assistant turn. Every style ends in the same boxed move (the search's)."""
+    answer = TARGET % row["action"]
+    if style == "answer":
+        return answer
+    if style == "safe":                     # ~20 tokens
+        safe = [a for a, _, s in row["cells"] if s in ("free", "food")]
+        return f"Safe: {', '.join(safe) or 'none'}\n{answer}"
+    if style == "cells":                    # ~50 tokens: the coordinate arithmetic spelled out
+        lines = [f"Head {tuple(row['head'])}, moving {row['dir']}."]
+        lines += [f"{a} -> {tuple(c)}: {s}" for a, c, s in row["cells"]]
+        return "\n".join(lines) + f"\nMove: {answer}"
+    if style == "room":                     # ~70 tokens: cells + room left after each safe move
+        lines = [f"Head {tuple(row['head'])}, moving {row['dir']}."]
+        for a, c, s in row["cells"]:
+            extra = f", room {row['room'][a]}" if a in row["room"] else ""
+            lines.append(f"{a} -> {tuple(c)}: {s}{extra}")
+        return "\n".join(lines) + f"\nMove: {answer}"
+    if style == "plan":                     # ~15 tokens: the search's next moves, first one played
+        return f"Plan: {' '.join(row['plan'][:PLAN_LEN])}\nMove: {answer}"
+    if style == "deadend":                  # ~60 tokens: cells + a yes/no trap flag per safe move
+        flag = lambda a: (", dead end" if row["dead"][a] else ", ok") if a in row["dead"] else ""
+        return "\n".join(cell_lines(row, flag)) + f"\nMove: {answer}"
+    if style == "cellsplan":                # ~60 tokens: cells, then the search's next 5 moves
+        return ("\n".join(cell_lines(row)) + f"\nPlan: {' '.join(row['plan'][:PLAN_LEN])}"
+                + f"\nMove: {answer}")
+    raise ValueError(style)
 
 
 def play(job):
@@ -60,11 +143,15 @@ def play(job):
     rng = random.Random(f"{load}-{seed}-{eps}")
     rows = []
     while not env.terminal:
-        label = choose(env, horizon, width, oracle=False)
+        label, path = choose(env, horizon, width, oracle=False, return_path=True)
         prompt = P.state_to_description(env.state_builder(), "reactive")
+        cells = neighbours(env)
         rows.append({"prompt": prompt, "action": label, "load": load, "seed": seed,
-                     "turn": env.game_turn, "eps": eps})
-        moves = safe_moves(env)
+                     "turn": env.game_turn, "eps": eps, "head": env.snake[-1],
+                     "dir": env.dir, "cells": cells, "room": room(env, cells),
+                     "dead": dead_ends(env, cells),
+                     "plan": "".join(path)})
+        moves = [a for a, _, s in cells if s in ("free", "food")]
         act = rng.choice(moves) if moves and rng.random() < eps else label
         env.step(act)
     return rows, env.reward, env.game_turn
@@ -124,6 +211,13 @@ def main():
     ap.add_argument("--seed-offset", type=int, default=100)
     ap.add_argument("--horizon", type=int, default=10)
     ap.add_argument("--width", type=int, default=200)
+    ap.add_argument("--target", default="answer", choices=["answer", "safe", "cells", "room", "plan", "deadend", "cellsplan"],
+                    help="answer: boxed move only; safe: list the safe moves first; "
+                         "cells: each neighbouring cell and what is in it, then the move; "
+                         "room: cells plus the free space left after each safe move; "
+                         "plan: the search's next 5 moves, then the first one; "
+                         "deadend: cells plus a dead end / ok flag per safe move; "
+                         "cellsplan: cells, then the 5-move plan")
     ap.add_argument("--out", default="sft_snake_search.jsonl")
     ap.add_argument("--score-dataset", action="store_true")
     ap.add_argument("--cache", default=str(REPO / "rtg_hf_cache"))
@@ -146,9 +240,9 @@ def main():
                 dup += 1
                 continue
             seen.add(r["prompt"])
-            r.update(game="snake", mode="reactive", enable_thinking=False, source="search",
+            r.update(game="snake", mode="reactive", enable_thinking=False, source="search", target=a.target,
                      messages=[{"role": "user", "content": r["prompt"]},
-                               {"role": "assistant", "content": TARGET % r["action"]}])
+                               {"role": "assistant", "content": target(a.target, r)}])
             rows.append(r)
     with open(a.out, "w") as f:
         for r in rows:
