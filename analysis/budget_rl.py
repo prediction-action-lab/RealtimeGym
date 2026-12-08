@@ -198,6 +198,102 @@ def cmd_eval(a):
 
 
 # ------------------------------------------------------------------------ collect
+def post(a, path, body):
+    req = urllib.request.Request(a.url.rstrip("/") + path, data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json",
+                                          "Authorization": "Bearer dummy"})
+    for attempt in range(5):
+        try:
+            with urllib.request.urlopen(req, timeout=4 * 3600) as r:
+                return json.loads(r.read())
+        except (urllib.error.URLError, OSError) as e:
+            if attempt == 4:
+                raise
+            print(f"  request failed ({repr(e)[:60]}), retrying", flush=True)
+            time.sleep(5 * (attempt + 1))
+
+
+CLOSE = "\n</think>\n\n"
+
+
+def boxed_answer(a, prompt, thinking, budget, kind):
+    """Close `thinking`, open \\boxed{ and take the model's most likely move letter there
+    (~5 tokens, so the answer always fits). Returns a sample, or None if no move letter
+    is among the top logprobs."""
+    head = thinking.rstrip() + CLOSE + "\\boxed{"
+    templ = _TOK.apply_chat_template([{"role": "user", "content": prompt}], tokenize=False,
+                                     add_generation_prompt=True, enable_thinking=a.thinking)
+    out = post(a, "/completions", {"model": a.model, "prompt": templ + head, "max_tokens": 1,
+                                   "temperature": 0, "logprobs": 20})
+    top = (out["choices"][0].get("logprobs") or {}).get("top_logprobs") or [{}]
+    moves = {}
+    for t, lp in (top[0] or {}).items():               # "L" or a merged "L}" token
+        m = t.strip().rstrip("}")
+        if m in ("L", "R", "U", "D") and lp > moves.get(m, -1e9):
+            moves[m] = lp
+    if not moves:
+        return None
+    move = max(moves, key=moves.get)
+    text = head + move + "}"
+    tok = ntokens(text)
+    return {"text": text, "tokens": tok, "cut": False, "move": move,
+            "fits": tok <= budget, "forced": True, "kind": kind}
+
+
+def thinking_of(text):
+    """The thinking part of a response, without the <think> tags."""
+    t = text.split("</think>")[0]
+    return t.split("<think>", 1)[-1].strip()
+
+
+def forced(a, prompt, s, budget):
+    """Budget forcing (hard cut), training data only: keep the first force_frac * N tokens
+    of an over-budget sample's thinking, then \\boxed{most likely move}. Never used at
+    eval: eval and inference are the raw model."""
+    ids = _TOK(s["text"], add_special_tokens=False)["input_ids"][: int(a.force_frac * budget)]
+    head = _TOK.decode(ids)
+    if "</think>" in head:                              # thinking already over: cut the answer only
+        head = head[: head.index("</think>")]
+    return boxed_answer(a, prompt, head, budget, "cut")
+
+
+REWRITE = (
+    "{prompt}\n\n"
+    "---\n"
+    "Below is your own reasoning about this turn. It is too long: you only have {budget} "
+    "tokens. Rewrite it as reasoning of at most {target} tokens, in the same first-person "
+    "thinking style. Keep the checks that decide the move (collisions, the tail, food "
+    "timing), drop repetition and dead ends, and end by stating the move you choose. "
+    "Write only the rewritten reasoning, with no \\boxed{{}} answer.\n\n"
+    "<reasoning>\n{thinking}\n</reasoning>")
+
+
+def rewrite(a, prompt, s, budget):
+    """Compressed sample, training data only: the model rewrites its own over-budget
+    thinking to about rewrite_frac * N tokens (hard cap force_frac * N), then
+    \\boxed{most likely move}. Unlike the hard cut, the reasoning ends in a decision and its
+    length follows N, so the training data shows one way of thinking at many lengths."""
+    target = int(a.rewrite_frac * budget)
+    cap = int(a.force_frac * budget) - ntokens("<think>\n")
+    src = thinking_of(s["text"])
+    frame = REWRITE.format(prompt=prompt, budget=budget, target=target, thinking="")
+    room = a.context - ntokens(frame) - cap - 256       # very long sources: keep the start
+    ids = _TOK(src, add_special_tokens=False)["input_ids"]
+    if len(ids) > room:
+        src = _TOK.decode(ids[:room])
+    out = post(a, "/chat/completions", {
+        "model": a.model, "max_tokens": cap, "temperature": 0.7, "top_p": 0.8,
+        "messages": [{"role": "user", "content": REWRITE.format(
+            prompt=prompt, budget=budget, target=target, thinking=src)}],
+        "chat_template_kwargs": {"enable_thinking": False}})
+    text = out["choices"][0]["message"].get("content") or ""
+    text = text.split("</think>")[-1].strip()           # empty think block in no-think mode
+    text = BOXED.sub("", text).replace("<reasoning>", "").replace("</reasoning>", "").strip()
+    if not text:
+        return None
+    return boxed_answer(a, prompt, "<think>\n" + text, budget, "rewrite")
+
+
 def collect_game(job):
     a, load, seed = job
     rng = random.Random(f"{load}-{seed}")
@@ -207,6 +303,11 @@ def collect_game(job):
         budget = rng.choice(a.budgets)
         prompt = prompt_for(env, budget)
         samples = generate(a, prompt, a.group, budget, a.temperature, a.top_p)
+        if _TOK is not None:
+            over = [s for s in samples if not s["fits"]]
+            extra = [forced(a, prompt, s, budget) for s in over[: a.force]]
+            extra += [rewrite(a, prompt, s, budget) for s in over[: a.rewrite]]
+            samples += [x for x in extra if x]
         q = q_table(env, a.horizon)
         q["S"] = q[env.dir]
         for s in samples:
@@ -231,13 +332,23 @@ def cmd_collect(a):
             for r in rows:
                 st["steps"] += 1
                 st["samples"] += len(r["samples"])
-                st["fit"] += sum(s["fits"] for s in r["samples"])
+                st["fit"] += sum(s["fits"] for s in r["samples"] if not s.get("forced"))
+                for s in r["samples"]:
+                    if s.get("forced"):
+                        k = s.get("kind", "cut")
+                        st[k] += 1
+                        st[k + "_ok"] += s["fits"] and bool(s["move"])
+                        st[k + "_tok"] += s["tokens"] / r["budget"]
             st["score"] += g["score"]
             if i % 10 == 0:
                 print(f"  {i}/{len(jobs)} games  {st['steps']} steps  "
                       f"{(time.time() - t0) / 60:.1f} min", flush=True)
-    print(f"collected {st['steps']} steps from {len(jobs)} games; samples within budget "
-          f"{st['fit'] / max(1, st['samples']):.1%}; mean score {st['score'] / len(jobs):.2f}")
+    own = st["samples"] - st["cut"] - st["rewrite"]
+    print(f"collected {st['steps']} steps from {len(jobs)} games; own samples within budget "
+          f"{st['fit'] / max(1, own):.1%}; mean score {st['score'] / len(jobs):.2f}")
+    for k in ("cut", "rewrite"):
+        print(f"  {k} samples {st[k]} ({st[k + '_ok']} fit with a move; "
+              f"mean length {st[k + '_tok'] / max(1, st[k]):.0%} of N)")
 
 
 # ------------------------------------------------------------------------- select
@@ -263,14 +374,21 @@ def cmd_select(a):
                 st["best sample still dies (a safe move existed)"] += 1   # don't teach a losing move
                 continue
             st["kept"] += 1
-            by_budget[r["budget"]] += 1
+            kind = s.get("kind", "cut") if s.get("forced") else "own"
+            st[f"kept ({kind})"] += 1
+            by_budget[(r["budget"], kind)] += 1
             out.write(json.dumps({
                 "messages": [{"role": "user", "content": r["prompt"]},
                              {"role": "assistant", "content": s["text"]}],
                 "action": s["move"], "budget": r["budget"], "tokens": s["tokens"],
-                "reward": top, "advantage": top - mean, "load": r["load"]}) + "\n")
+                "reward": top, "advantage": top - mean, "load": r["load"],
+                "forced": bool(s.get("forced")), "kind": kind}) + "\n")
     print(f"select: {dict(st)}")
-    print(f"  kept per budget: {dict(sorted(by_budget.items()))} -> {a.out}")
+    print("  kept per budget (own / cut / rewrite):")
+    for b in sorted({b for b, _ in by_budget}):
+        print(f"    {b:6d}: {by_budget[(b, 'own')]} / {by_budget[(b, 'cut')]} / "
+              f"{by_budget[(b, 'rewrite')]}")
+    print(f"  -> {a.out}")
 
 
 # ------------------------------------------------------------------------- report
@@ -330,6 +448,18 @@ def main():
     p.add_argument("--horizon", type=int, default=5)
     p.add_argument("--lam", type=float, default=1.0, help="over-budget penalty")
     p.add_argument("--fmt", type=float, default=1.0, help="no-boxed-move penalty")
+    p.add_argument("--force", type=int, default=2,
+                   help="per step, add a budget-forced version of up to this many over-budget "
+                        "samples (training data only; 0 = off)")
+    p.add_argument("--force-frac", type=float, default=0.9,
+                   help="forced samples keep this share of N for thinking, then \\boxed{move} "
+                        "(also the hard cap on rewritten thinking)")
+    p.add_argument("--rewrite", type=int, default=2,
+                   help="per step, add a compressed version of up to this many over-budget "
+                        "samples: the model rewrites its own thinking to fit (training data "
+                        "only; 0 = off)")
+    p.add_argument("--rewrite-frac", type=float, default=0.75,
+                   help="rewritten thinking is asked to be about this share of N")
 
     p = sub.add_parser("select")
     p.add_argument("collect")
